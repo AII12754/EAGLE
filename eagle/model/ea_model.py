@@ -21,6 +21,12 @@ from .cnets1 import Model as Model1
 from .configs import EConfig
 
 
+import weakref
+import torch.multiprocessing as mp
+from .dlp_worker import planning_worker
+from .cnets import Model as CnetsModel
+
+
 class EaModel(nn.Module):
 
     def __init__(
@@ -34,6 +40,7 @@ class EaModel(nn.Module):
             top_k,
             threshold,
             ea_layer_state_dict,
+            dlp_config=None,
     ):
 
         super().__init__()
@@ -52,10 +59,10 @@ class EaModel(nn.Module):
         except:
             bias = True
         if use_eagle3:
-            self.ea_layer = Model(config, bias=bias, total_tokens=total_token, depth=depth, top_k=top_k,
+            self.ea_layer: CnetsModel = Model(config, bias=bias, total_tokens=total_token, depth=depth, top_k=top_k,
                                   threshold=threshold, path=base_model_name_or_path,load_emb=True)
         else:
-            self.ea_layer = Model1(config, bias=bias, total_tokens=total_token, depth=depth, top_k=top_k,
+            self.ea_layer: CnetsModel = Model1(config, bias=bias, total_tokens=total_token, depth=depth, top_k=top_k,
                                   threshold=threshold, path=base_model_name_or_path,load_emb=True)
 
         low_memory = False
@@ -76,12 +83,54 @@ class EaModel(nn.Module):
         self.ea_layer.to(self.base_model.dtype).to(device)
         self.ea_layer.init_tree()
 
-    def get_tokenizer(self):
-        """Get the tokenizer of the base model.
+        # DLP Initialization
+        self.dlp_enabled = dlp_config is not None
+        if self.dlp_enabled:
+            self._initialize_dlp(dlp_config)
 
-        Returns:
-            Tokenizer: The tokenizer of the base model.
-        """
+    def _initialize_dlp(self, dlp_config):
+        self.dlp_config = dlp_config
+        self.activation_queue = mp.Queue()
+        self.candidate_queue = mp.Queue()
+        worker_device = self.dlp_config.get('device', 'cpu')
+        self.dlp_worker_process = mp.Process(
+            target=planning_worker,
+            args=(
+                self.activation_queue,
+                self.candidate_queue,
+                self.dlp_config,
+                self.vocab_size,
+                worker_device,
+                self.dlp_config.get('max_depth', 5),
+                self.dlp_config.get('num_branches', 3)
+            )
+        )
+        self.dlp_worker_process.start()
+        self._register_activation_hook()
+        weakref.finalize(self, self.shutdown_dlp_worker)
+
+    def shutdown_dlp_worker(self):
+        if hasattr(self, 'dlp_worker_process') and self.dlp_worker_process.is_alive():
+            self.activation_queue.put(None)
+            self.dlp_worker_process.join(timeout=5)
+            if self.dlp_worker_process.is_alive():
+                self.dlp_worker_process.terminate()
+            if hasattr(self, 'activation_hook_handle'):
+                self.activation_hook_handle.remove()
+
+    def _activation_capture_hook(self, module, input, output):
+        if self.dlp_enabled:
+            last_token = input[0][:, -1:]
+            last_hidden_state = output[0]
+            self.activation_queue.put(
+                (last_hidden_state.detach().cpu(non_blocking=True), last_token.detach().cpu(non_blocking=True))
+            )
+
+    def _register_activation_hook(self):
+        target_layer = self.base_model.model.layers[-1]
+        self.activation_hook_handle = target_layer.register_forward_hook(self._activation_capture_hook)
+
+    def get_tokenizer(self):
         return self.tokenizer
 
     @classmethod
@@ -94,23 +143,16 @@ class EaModel(nn.Module):
             depth=7,
             top_k=10,
             threshold=1.0,
+            dlp_config=None,
             **kwargs,
     ):
-        # assert Type=="LLaMA" or "Mixtral"
         Type = AutoConfig.from_pretrained(base_model_path).architectures[0]
-
         if Type == 'LlamaForCausalLM':
-            base_model = KVLlamaForCausalLM.from_pretrained(
-                base_model_path, **kwargs
-            )
+            base_model = KVLlamaForCausalLM.from_pretrained(base_model_path, **kwargs)
         elif Type == 'Qwen2ForCausalLM':
-            base_model = KVQwen2ForCausalLM.from_pretrained(
-                base_model_path, **kwargs
-            )
+            base_model = KVQwen2ForCausalLM.from_pretrained(base_model_path, **kwargs)
         else:
-            base_model = KVMixtralForCausalLM.from_pretrained(
-                base_model_path, **kwargs
-            )
+            base_model = KVMixtralForCausalLM.from_pretrained(base_model_path, **kwargs)
 
         configpath = os.path.join(ea_model_path, "config.json")
         if not os.path.exists(configpath):
@@ -120,14 +162,14 @@ class EaModel(nn.Module):
             load_model_path = os.path.join(ea_model_path, "pytorch_model.bin")
             if not os.path.exists(load_model_path):
                 load_model_path = hf_hub_download(ea_model_path, "pytorch_model.bin")
-            ea_layer_state_dict = torch.load(load_model_path,
-                                             map_location=base_model.device)
+            ea_layer_state_dict = torch.load(load_model_path, map_location=base_model.device)
         except:
             from safetensors.torch import load_file
             load_model_path = os.path.join(ea_model_path, "model.safetensors")
             if not os.path.exists(load_model_path):
                 load_model_path = hf_hub_download(ea_model_path, "model.safetensors")
             ea_layer_state_dict = load_file(load_model_path)
+
         model = cls(
             use_eagle3,
             base_model,
@@ -137,7 +179,8 @@ class EaModel(nn.Module):
             depth,
             top_k,
             threshold,
-            ea_layer_state_dict
+            ea_layer_state_dict,
+            dlp_config=dlp_config,
         )
 
         if total_token == -1:
@@ -241,6 +284,20 @@ class EaModel(nn.Module):
         draft_tokens, retrieve_indices, tree_mask, tree_position_ids, logits, hidden_state, sample_token = initialize_tree(
             input_ids, self, past_key_values, logits_processor
         )
+
+        if self.dlp_enabled:
+            try:
+                dlp_tree_choices = self.candidate_queue.get_nowait()
+                if dlp_tree_choices:
+                    top_k = self.ea_layer.top_k
+                    dlp_buffers = generate_tree_buffers(dlp_tree_choices, device=input_ids.device, top_k=top_k)
+                    draft_tokens = dlp_buffers["tree_indices"].unsqueeze(0)
+                    retrieve_indices = dlp_buffers["retrieve_indices"]
+                    tree_mask = dlp_buffers["tree_attn_mask"]
+                    tree_position_ids = dlp_buffers["tree_position_ids"]
+            except mp.queues.Empty:
+                pass
+
         new_token = 0
         max_length = max_length - self.ea_layer.total_tokens - 10
         for idx in range(max_length):
